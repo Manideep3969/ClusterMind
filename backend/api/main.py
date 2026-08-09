@@ -64,17 +64,29 @@ async def health():
 
 @app.get("/api/pods")
 async def list_pods(namespace: str | None = None):
-    return get_all_pods(namespace)
+    try:
+        return get_all_pods(namespace)
+    except Exception as e:
+        logger.error(f"Failed to get pods: {e}")
+        return {"error": str(e), "data": []}
 
 
 @app.get("/api/nodes")
 async def list_nodes():
-    return get_all_nodes()
+    try:
+        return get_all_nodes()
+    except Exception as e:
+        logger.error(f"Failed to get nodes: {e}")
+        return {"error": str(e), "data": []}
 
 
 @app.get("/api/metrics")
 async def get_metrics():
-    return get_node_metrics()
+    try:
+        return get_node_metrics()
+    except Exception as e:
+        logger.error(f"Failed to get metrics: {e}")
+        return {"error": str(e), "data": {}}
 
 
 @app.post("/api/scan")

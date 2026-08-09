@@ -3,8 +3,6 @@ from datetime import datetime
 from agents.llm import analyze
 from models.schemas import PodReport, Severity
 
-logger = __import__("logging").getLogger(__name__)
-
 SYSTEM_PROMPT = """You are a Kubernetes Pod Health Analyst. Analyze pod data and identify health issues.
 You must respond with ONLY valid JSON, no markdown formatting, no code blocks, just raw JSON."""
 
@@ -26,8 +24,10 @@ def analyze_pods(pods_data: list[dict]) -> list[PodReport]:
     if not pods_data:
         return []
 
-    prompt = ANALYSIS_PROMPT.format(pods_json=json.dumps(pods_data, indent=2))
-    raw = analyze(prompt, SYSTEM_PROMPT)
+    raw = analyze(ANALYSIS_PROMPT.format(pods_json=json.dumps(pods_data, indent=2)), SYSTEM_PROMPT)
+
+    if raw is None:
+        return _rule_based_pod_analysis(pods_data)
 
     try:
         text = raw.strip()
@@ -58,5 +58,53 @@ def analyze_pods(pods_data: list[dict]) -> list[PodReport]:
             )
         return reports
     except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse pod analysis: {e}")
-        return []
+        return _rule_based_pod_analysis(pods_data)
+
+
+def _rule_based_pod_analysis(pods_data: list[dict]) -> list[PodReport]:
+    reports = []
+    for pod in pods_data:
+        issues = []
+        severity = Severity.HEALTHY
+        recommendation = ""
+        status = pod.get("status", "Unknown")
+        restarts = pod.get("restarts", 0)
+        name = pod.get("name", "unknown")
+        namespace = pod.get("namespace", "default")
+
+        if status == "CrashLoopBackOff":
+            severity = Severity.CRITICAL
+            issues.append("Container is in CrashLoopBackOff - repeatedly crashing and restarting")
+            recommendation = "Check container logs with `kubectl logs` and fix the application error. Consider adding readiness/liveness probes."
+        elif status == "OOMKilled":
+            severity = Severity.CRITICAL
+            issues.append("Container was killed due to OOM (Out of Memory)")
+            recommendation = "Increase memory limits in the pod spec or optimize the application memory usage."
+        elif status == "ImagePullBackOff":
+            severity = Severity.WARNING
+            issues.append("Cannot pull container image - ImagePullBackOff")
+            recommendation = "Verify the image name and tag are correct. Check if the image registry is accessible and credentials are configured."
+        elif status == "Pending":
+            severity = Severity.INFO
+            issues.append("Pod is in Pending state - not yet scheduled")
+            recommendation = "Check if nodes have sufficient resources. Inspect with `kubectl describe pod` for scheduling failures."
+        elif status == "Running":
+            if restarts > 5:
+                severity = Severity.WARNING
+                issues.append(f"Pod has {restarts} restarts, indicating instability")
+                recommendation = "Investigate restart causes with `kubectl describe pod` and check application logs."
+            elif restarts > 0:
+                severity = Severity.INFO
+                issues.append(f"Pod has {restarts} restart(s)")
+                recommendation = "Monitor for further restarts. Check logs if restarts increase."
+            else:
+                severity = Severity.HEALTHY
+                issues.append("Pod is running normally")
+                recommendation = "No action needed."
+
+        reports.append(PodReport(
+            name=name, namespace=namespace, status=status,
+            restarts=restarts, severity=severity, issues=issues,
+            recommendation=recommendation, timestamp=datetime.utcnow(),
+        ))
+    return reports
