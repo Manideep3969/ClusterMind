@@ -1,6 +1,5 @@
-import httpx
 import logging
-from config import OLLAMA_BASE_URL
+from k8s_client import is_mock
 
 logger = logging.getLogger(__name__)
 
@@ -21,15 +20,6 @@ MOCK_METRICS = {
 
 
 def get_node_metrics() -> dict:
-    try:
-        resp = httpx.get(f"{OLLAMA_BASE_URL.replace('11434', '10250')}/metrics", timeout=5)
-        if resp.status_code == 200:
-            return _parse_metrics(resp.text)
-    except Exception:
-        pass
-
-    from k8s_client import is_mock
-
     if is_mock():
         return MOCK_METRICS
 

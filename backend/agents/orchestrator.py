@@ -1,7 +1,7 @@
 import json
 from datetime import datetime
 from agents.llm import analyze
-from models.schemas import ClusterHealthReport, Severity
+from models.schemas import ClusterHealthReport, PodReport, NodeReport, LogAnalysis, Severity
 
 logger = __import__("logging").getLogger(__name__)
 
@@ -47,18 +47,22 @@ def orchestrate(pod_reports: list[dict], node_reports: list[dict], log_analyses:
     )
     raw = analyze(prompt, SYSTEM_PROMPT)
 
+    if raw is None:
+        return _rule_based_orchestrate(pod_reports, node_reports, log_analyses)
+
     try:
         text = raw.strip()
         if text.startswith("```"):
             text = text.split("\n", 1)[1].rsplit("```", 1)[0]
         data = json.loads(text)
 
+        if isinstance(data, list):
+            raise ValueError("Orchestrator returned a list instead of dict")
+
         severity = Severity.HEALTHY
         s = data.get("overall_severity", "healthy").lower()
         if s in ("critical", "warning", "info", "healthy"):
             severity = Severity(s)
-
-        from models.schemas import PodReport, NodeReport, LogAnalysis
 
         pod_report_objs = [PodReport(**p) for p in pod_reports] if pod_reports else []
         node_report_objs = [NodeReport(**n) for n in node_reports] if node_reports else []
@@ -77,10 +81,67 @@ def orchestrate(pod_reports: list[dict], node_reports: list[dict], log_analyses:
             unhealthy_nodes=data.get("unhealthy_nodes", unhealthy_nodes),
             timestamp=datetime.utcnow(),
         )
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, ValueError) as e:
         logger.error(f"Failed to parse orchestration: {e}")
-        return ClusterHealthReport(
-            overall_severity=Severity.WARNING,
-            summary="Failed to parse orchestrator output",
-            recommendations=["Retry the analysis"],
-        )
+        return _rule_based_orchestrate(pod_reports, node_reports, log_analyses)
+
+
+def _rule_based_orchestrate(pod_reports: list[dict], node_reports: list[dict], log_analyses: list[dict]) -> ClusterHealthReport:
+    pod_objs = [PodReport(**p) for p in pod_reports] if pod_reports else []
+    node_objs = [NodeReport(**n) for n in node_reports] if node_reports else []
+    log_objs = [LogAnalysis(**a) for a in log_analyses] if log_analyses else []
+
+    healthy_pods = sum(1 for p in pod_objs if p.severity == Severity.HEALTHY)
+    unhealthy_pods = len(pod_objs) - healthy_pods
+    healthy_nodes = sum(1 for n in node_objs if n.severity == Severity.HEALTHY)
+    unhealthy_nodes = len(node_objs) - healthy_nodes
+
+    severities = [p.severity for p in pod_objs] + [n.severity for n in node_objs] + [a.severity for a in log_objs]
+
+    if Severity.CRITICAL in severities:
+        overall = Severity.CRITICAL
+    elif Severity.WARNING in severities:
+        overall = Severity.WARNING
+    elif Severity.INFO in severities:
+        overall = Severity.INFO
+    else:
+        overall = Severity.HEALTHY
+
+    recommendations = []
+    for p in pod_objs:
+        if p.severity in (Severity.CRITICAL, Severity.WARNING) and p.recommendation:
+            recommendations.append(f"[Pod/{p.name}] {p.recommendation}")
+    for n in node_objs:
+        if n.severity in (Severity.CRITICAL, Severity.WARNING) and n.recommendation:
+            recommendations.append(f"[Node/{n.name}] {n.recommendation}")
+    for a in log_objs:
+        if a.severity in (Severity.CRITICAL, Severity.WARNING) and a.recommendation:
+            recommendations.append(f"[Log/{a.pod_name}] {a.recommendation}")
+
+    summary_parts = []
+    if unhealthy_pods > 0:
+        summary_parts.append(f"{unhealthy_pods} pod(s) have issues")
+    if unhealthy_nodes > 0:
+        summary_parts.append(f"{unhealthy_nodes} node(s) have issues")
+    if not summary_parts:
+        summary = "All pods and nodes are healthy."
+    else:
+        summary = ". ".join(summary_parts) + "."
+    if overall == Severity.CRITICAL:
+        summary += " Critical issues require immediate attention."
+    elif overall == Severity.WARNING:
+        summary += " Warnings should be investigated."
+
+    return ClusterHealthReport(
+        overall_severity=overall,
+        pod_reports=pod_objs,
+        node_reports=node_objs,
+        log_analyses=log_objs,
+        summary=summary,
+        recommendations=recommendations[:10],
+        healthy_pods=healthy_pods,
+        unhealthy_pods=unhealthy_pods,
+        healthy_nodes=healthy_nodes,
+        unhealthy_nodes=unhealthy_nodes,
+        timestamp=datetime.utcnow(),
+    )
